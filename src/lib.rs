@@ -17,4 +17,5 @@ pub mod models;
 pub mod observability;
 pub mod ops;
 pub mod parser;
+pub mod speeding;
 pub mod utils;
