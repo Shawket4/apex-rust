@@ -212,6 +212,19 @@ impl Default for Rules {
 /// Posted limits under this are not limits for a moving truck (parking
 /// aisles, the odd 5 km/h tag); they are ignored.
 const POSTED_FLOOR: u16 = 20;
+/// On a motorway, trunk or primary road a posted limit under this marks a
+/// toll or checkpoint plaza tagged over a longer way (a 20 on the Cairo–Suez
+/// road near Suez, driven at a median 47): ignored too.
+const MAJOR_POSTED_FLOOR: u16 = 40;
+
+/// The lowest posted limit believed on this class of road.
+fn posted_floor(road_class: &str) -> u16 {
+    if matches!(road_class, "motorway" | "trunk" | "primary") {
+        MAJOR_POSTED_FLOOR
+    } else {
+        POSTED_FLOOR
+    }
+}
 
 pub fn category(road_class: &str, road_use: &str, density: u8, urban_density: i16) -> Category {
     let urban = i16::from(density) >= urban_density;
@@ -273,14 +286,12 @@ impl Rules {
             category: cat,
             urban,
         };
-        if let Some(t) = e
-            .truck_posted_kmh
-            .filter(|&t| t >= POSTED_FLOOR && t < limit.kmh)
-        {
+        let floor = posted_floor(&e.road_class);
+        if let Some(t) = e.truck_posted_kmh.filter(|&t| t >= floor && t < limit.kmh) {
             limit.kmh = t;
             limit.source = LimitSource::TruckPosted;
         }
-        if let Some(p) = e.posted_kmh.filter(|&p| p >= POSTED_FLOOR && p < limit.kmh) {
+        if let Some(p) = e.posted_kmh.filter(|&p| p >= floor && p < limit.kmh) {
             limit.kmh = p;
             limit.source = LimitSource::Posted;
         }
@@ -363,10 +374,16 @@ mod tests {
         assert_eq!(r.limit_for(&e).source, LimitSource::Posted);
         e.truck_posted_kmh = Some(50);
         assert_eq!(r.limit_for(&e).kmh, 50);
-        // A 5 km/h tag is not a road limit.
+        // A 5 km/h tag is not a road limit, nor a plaza's 20 on a trunk road.
         e.posted_kmh = Some(5);
         e.truck_posted_kmh = None;
         assert_eq!(r.limit_for(&e).kmh, 70);
+        e.posted_kmh = Some(20);
+        assert_eq!(r.limit_for(&e).kmh, 70);
+        // A 30 on a city street still counts.
+        let mut street = edge("residential", "road", 12);
+        street.posted_kmh = Some(30);
+        assert_eq!(r.limit_for(&street).kmh, 30);
     }
 
     #[test]
