@@ -16,8 +16,23 @@ pub fn bucket(speed: f32) -> usize {
     ((speed.max(0.0) / 5.0) as usize).min(HIST_BUCKETS - 1)
 }
 
+/// The number every rule or override change bumps.
+pub async fn rules_version(pool: &PgPool) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT rules_version FROM speeding.scan_state")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 pub async fn load_rules(pool: &PgPool) -> Result<Rules> {
-    let mut rules = Rules::default();
+    // The version first: a change landing while the rest is read leaves an
+    // older number with newer rules, which only costs a redo, never a miss.
+    let version = rules_version(pool).await?;
+    let mut rules = Rules {
+        version,
+        ..Rules::default()
+    };
     let rows: Vec<(String, i16)> =
         sqlx::query_as("SELECT category, limit_kmh FROM speeding.limit_rules")
             .fetch_all(pool)
@@ -179,8 +194,21 @@ fn r16(x: f32) -> i16 {
 
 /// Write one truck-day: its totals, its events (replacing the last scan's)
 /// and the roads it drove. One transaction.
-pub async fn save_day(pool: &PgPool, rules: &Rules, d: &DayScan) -> Result<()> {
+/// Store one scanned truck-day. `Ok(false)` stores nothing: the rules
+/// changed since `rules` were read, and the day must be judged again.
+pub async fn save_day(pool: &PgPool, rules: &Rules, d: &DayScan) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    // Held to commit: a rule change (which bumps the version first) waits for
+    // this save, then marks the day stale; or this waits for it and sees the
+    // new number.
+    let version: i64 =
+        sqlx::query_scalar("SELECT rules_version FROM speeding.scan_state FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+    if version != rules.version {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let t = &d.totals;
     let count = |s: &str| d.events.iter().filter(|e| e.severity.key() == s).count() as i32;
     sqlx::query(
@@ -237,7 +265,7 @@ pub async fn save_day(pool: &PgPool, rules: &Rules, d: &DayScan) -> Result<()> {
         upsert_roads(&mut tx, rules, &d.roads, d.count_roads).await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn set_driver(
@@ -502,13 +530,20 @@ type RoadAttrs = (i64, String, String, i16, i16, Option<i16>, Option<i16>);
 /// (all of them, or only those that drove that road). The scanner works
 /// through them newest first, within its CPU budget.
 pub async fn apply_rule_change(pool: &PgPool, way: Option<i64>) -> Result<(u64, u64)> {
+    // One transaction, the version bump first: it waits for a save in
+    // progress, and a save that starts after it waits for this to commit and
+    // then sees the new version (see save_day).
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE speeding.scan_state SET rules_version = rules_version + 1")
+        .execute(&mut *tx)
+        .await?;
     let rules = load_rules(pool).await?;
     let rows: Vec<RoadAttrs> = sqlx::query_as(
         "SELECT way_id, road_class, road_use, density_min, density_max, posted_kmh, truck_posted_kmh
          FROM speeding.roads WHERE $1::int8 IS NULL OR way_id = $1",
     )
     .bind(way)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let (mut ids, mut cat, mut lim, mut src, mut mixed) = (vec![], vec![], vec![], vec![], vec![]);
     for (w, class, use_, a, b, p, tp) in rows {
@@ -539,24 +574,25 @@ pub async fn apply_rule_change(pool: &PgPool, way: Option<i64>) -> Result<(u64, 
     .bind(lim)
     .bind(src)
     .bind(mixed)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     let days = match way {
-        None => mark_stale(pool, None, None).await?,
+        None => mark_stale(&mut *tx, None, None).await?,
         Some(w) => sqlx::query(
             "UPDATE speeding.truck_days SET stale = true WHERE NOT stale AND way_ids @> ARRAY[$1::int8]",
         )
         .bind(w)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected(),
     };
+    tx.commit().await?;
     Ok((roads, days))
 }
 
-pub async fn mark_stale(
-    pool: &PgPool,
+pub async fn mark_stale<'e>(
+    ex: impl sqlx::PgExecutor<'e>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<u64> {
@@ -566,7 +602,7 @@ pub async fn mark_stale(
     )
     .bind(from)
     .bind(to)
-    .execute(pool)
+    .execute(ex)
     .await?
     .rows_affected())
 }
@@ -577,6 +613,15 @@ pub async fn watermark(pool: &PgPool) -> Result<String> {
             .fetch_one(pool)
             .await?,
     )
+}
+
+/// The days waiting, as soon as a pass has counted them.
+pub async fn record_backlog(pool: &PgPool, backlog: i32) -> Result<()> {
+    sqlx::query("UPDATE speeding.scan_state SET backlog = $1")
+        .bind(backlog)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn record_pass(

@@ -75,7 +75,7 @@ Road speed histograms count a day once, and only after it is settled (before yes
 
 ## Watching it
 
-    SELECT * FROM speeding.scan_state;   -- last pass, backlog, last error, live check time
+    SELECT * FROM speeding.scan_state;   -- last pass, backlog (set when a pass starts), last error, live check time
 
 The log has one line per pass that did work (`speeding: scanned N truck-day(s) …`) and a warning
 when a pass fails. From any Claude chat with the Apex connector: `speeding_now`.
@@ -92,6 +92,12 @@ days stale for a rescan:
 - `POST /api/v1/speeding/rescan` takes `{"from": "2026-12-01", "to": "2026-12-10"}`.
 
 A rescan matches the tracks with Valhalla again.
+
+A change is safe while a pass runs. Every change bumps `scan_state.rules_version` in the same
+transaction that re-derives roads and marks days stale. Each save reads that number under a
+share lock, and a pass still holding older rules re-reads them and judges the day again
+(without matching it again) instead of writing old results. The live check re-reads the rules
+as soon as the number moves.
 
 ## Read endpoints (permission 3)
 

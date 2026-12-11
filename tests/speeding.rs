@@ -509,6 +509,44 @@ fn tempfile_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
+/// A pass loads the rules once. A change landing while it runs must not be
+/// overwritten by that pass's saves (seen live: roads kept the old limit).
+#[actix_web::test]
+async fn a_rule_change_during_a_pass_is_not_overwritten() {
+    let pool = db("speeding_race").await;
+    let before = store::load_rules(&pool).await.unwrap();
+    sqlx::query("UPDATE speeding.limit_rules SET limit_kmh = 90 WHERE category = 'highway'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store::apply_rule_change(&pool, None).await.unwrap();
+
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let scan = |rules_note: &str| store::DayScan {
+        vehicle_id: "etit-1".into(),
+        day,
+        plate: rules_note.into(),
+        car_id: Some(1),
+        source_fetched_at: "2026-12-02T00:00:00Z".into(),
+        totals: Default::default(),
+        events: vec![],
+        roads: vec![],
+        count_roads: false,
+    };
+    // Judged with the old rules: refused, nothing stored.
+    assert!(!store::save_day(&pool, &before, &scan("old")).await.unwrap());
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM speeding.truck_days")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // Re-read: stored.
+    let after = store::load_rules(&pool).await.unwrap();
+    assert_eq!(after.version, before.version + 1);
+    assert_eq!(after.limits[&apex::speeding::limits::Category::Highway], 90);
+    assert!(store::save_day(&pool, &after, &scan("new")).await.unwrap());
+}
+
 /// A local run on a copy of the real GPS store and the real Valhalla, kept
 /// out of CI. The directory holds `etit.db` (a sample of etit-proxy's store)
 /// and `seed.csv` (drivers `id,name`, then `===CARS` and cars

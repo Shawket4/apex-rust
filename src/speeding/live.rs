@@ -132,10 +132,16 @@ pub async fn run(s: Scanner, every: Duration) {
     let mut rules: Option<(Rules, std::time::Instant)> = None;
     tokio::time::sleep(Duration::from_secs(15)).await;
     loop {
-        // The rules rarely change: re-read them every ten minutes.
-        if rules
-            .as_ref()
-            .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(600))
+        // Re-read the rules when a change bumped their version, and every
+        // ten minutes in any case.
+        let moved = match (&rules, store::rules_version(&s.pool).await) {
+            (Some((r, _)), Ok(v)) => v != r.version,
+            _ => false,
+        };
+        if moved
+            || rules
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(600))
         {
             match store::load_rules(&s.pool).await {
                 Ok(r) => rules = Some((r, std::time::Instant::now())),
