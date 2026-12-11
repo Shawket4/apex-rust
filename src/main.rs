@@ -253,6 +253,9 @@ async fn main() -> std::io::Result<()> {
     let advisor = apex::advisor::Advisor::from_env();
     if !cutover_pending {
         tokio::spawn(apex::advisor::digest::run_schedule(pool.clone(), advisor.clone()));
+        // Speeding detection: the scanner and the live check run beside the
+        // server, on the GPS store and Valhalla on this VPS (src/speeding).
+        apex::speeding::spawn(pool.clone());
     }
 
     HttpServer::new(move || {
@@ -304,6 +307,7 @@ async fn main() -> std::io::Result<()> {
         } else {
             app.configure(api::configure)
                 .configure(apex::advisor::handlers::configure)
+                .configure(apex::speeding::handlers::configure)
         };
         app.configure(configure_routes)
     })
