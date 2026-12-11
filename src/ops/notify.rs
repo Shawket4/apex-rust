@@ -138,6 +138,47 @@ async fn publish(title: String, body: String, tags: &str, priority: &str, click:
     }
 }
 
+/// Publish as JSON, which keeps UTF-8 (Arabic plates and names) in the title
+/// too, to any topic. Does nothing when `topic` is empty. Never fails: a
+/// failed send is logged.
+pub async fn push(
+    topic: &str,
+    title: &str,
+    body: &str,
+    tags: &[&str],
+    priority: u8,
+    click: Option<&str>,
+    click_label: &str,
+) {
+    if topic.is_empty() {
+        return;
+    }
+    let mut msg = serde_json::json!({
+        "topic": topic,
+        "title": title,
+        "message": body,
+        "tags": tags,
+        "priority": priority,
+    });
+    if let Some(url) = click {
+        msg["click"] = url.into();
+        msg["actions"] = serde_json::json!([
+            { "action": "view", "label": click_label, "url": url, "clear": true }
+        ]);
+    }
+    let mut req = reqwest::Client::new()
+        .post(CONFIG.ntfy_url.trim_end_matches('/'))
+        .json(&msg);
+    if let Some(token) = &CONFIG.ntfy_token {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => debug!("ntfy sent"),
+        Ok(r) => warn!("ntfy rejected the message: HTTP {}", r.status()),
+        Err(e) => warn!("ntfy send failed: {e}"),
+    }
+}
+
 /// Announce transactions created by one parse run.
 ///
 /// Batching rule: a handful get individual notifications with their own deep

@@ -160,6 +160,9 @@ fn config(gps: &std::path::Path, valhalla: &str) -> SpeedingConfig {
         pass_budget_secs: 300,
         live_every_secs: 60,
         backfill_from: NaiveDate::from_ymd_opt(2025, 4, 17).unwrap(),
+        alert_excess_kmh: 30,
+        alert_cooldown_mins: 30,
+        alert_topic: String::new(),
     }
 }
 
