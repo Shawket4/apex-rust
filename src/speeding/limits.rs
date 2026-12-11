@@ -194,6 +194,8 @@ pub struct Rules {
     pub settings: Settings,
     /// The owner's per-road limits, by OSM way id.
     pub overrides: HashMap<i64, u16>,
+    /// `scan_state.rules_version` when these were read.
+    pub version: i64,
 }
 
 impl Default for Rules {
@@ -205,6 +207,7 @@ impl Default for Rules {
                 .collect(),
             settings: Settings::default(),
             overrides: HashMap::new(),
+            version: 0,
         }
     }
 }

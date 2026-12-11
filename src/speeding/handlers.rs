@@ -557,7 +557,7 @@ async fn rescan(
             .transpose()
             .map_err(|_| AppError::BadRequest("dates are YYYY-MM-DD".into()))
     };
-    let n = store::mark_stale(&pool, parse(&body.from)?, parse(&body.to)?)
+    let n = store::mark_stale(pool.get_ref(), parse(&body.from)?, parse(&body.to)?)
         .await
         .map_err(db)?;
     Ok(HttpResponse::Ok().json(json!({ "truck_days_to_rescan": n })))

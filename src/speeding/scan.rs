@@ -297,7 +297,7 @@ impl Scanner {
     /// vanished. Errors when Valhalla is down (the day is retried later).
     async fn scan_day(
         &self,
-        rules: &Rules,
+        rules: &mut Rules,
         cars: &[Car],
         plates: &HashMap<String, String>,
         prev: Option<&store::Scanned>,
@@ -314,41 +314,48 @@ impl Scanner {
             .filter(|&i| pts[i].speed >= MOVING_KMH)
             .collect();
         let moving: Vec<Point> = moving_idx.iter().map(|&i| pts[i]).collect();
-        let (matches, calls) = self.valhalla.match_track(&moving).await?;
+        let (raw, calls) = self.valhalla.match_track(&moving).await?;
         report.valhalla_calls += calls;
-        let matches = settle(&pts, &matches, &moving_idx, rules);
-
-        let judged = judge(&pts, &matches, &moving_idx, rules);
-        let (events, totals) = detect::detect(&judged, &rules.settings);
-        let roads = roads_seen(
-            &pts,
-            &matches,
-            &moving_idx,
-            f32::from(rules.settings.max_match_metres),
-            &self.names,
-        );
 
         let etit_plate = plates.get(&job.vehicle_id).cloned().unwrap_or_default();
         let car = store::car_for(cars, &job.vehicle_id, &etit_plate);
         // A day is final once etit-proxy stops rewriting it (after yesterday).
         let settled = day < cairo_today() - chrono::Duration::days(1);
-        let scan = DayScan {
-            vehicle_id: job.vehicle_id.clone(),
-            day,
-            plate: car
-                .map(|c| c.plate.clone())
-                .filter(|p| !p.is_empty())
-                .unwrap_or(etit_plate),
-            car_id: car.map(|c| c.id),
-            source_fetched_at: fetched_at.clone(),
-            count_roads: settled && !prev.is_some_and(|p| p.roads_counted),
-            totals,
-            events,
-            roads,
-        };
-        report.events += scan.events.len();
-        store::save_day(&self.pool, rules, &scan).await?;
-        Ok(Some(fetched_at))
+        // The roads do not depend on the rules, so when the rules change
+        // under the save the day is judged again without another match.
+        for _ in 0..3 {
+            let matches = settle(&pts, &raw, &moving_idx, rules);
+            let judged = judge(&pts, &matches, &moving_idx, rules);
+            let (events, totals) = detect::detect(&judged, &rules.settings);
+            let roads = roads_seen(
+                &pts,
+                &matches,
+                &moving_idx,
+                f32::from(rules.settings.max_match_metres),
+                &self.names,
+            );
+            let scan = DayScan {
+                vehicle_id: job.vehicle_id.clone(),
+                day,
+                plate: car
+                    .map(|c| c.plate.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| etit_plate.clone()),
+                car_id: car.map(|c| c.id),
+                source_fetched_at: fetched_at.clone(),
+                count_roads: settled && !prev.is_some_and(|p| p.roads_counted),
+                totals,
+                events,
+                roads,
+            };
+            if store::save_day(&self.pool, rules, &scan).await? {
+                report.events += scan.events.len();
+                return Ok(Some(fetched_at));
+            }
+            log::info!("speeding: rules changed during the pass, re-reading them");
+            *rules = store::load_rules(&self.pool).await?;
+        }
+        anyhow::bail!("the rules kept changing while this day was saved")
     }
 
     /// One pass. Returns what it did; the watermark only moves past rows
@@ -356,7 +363,7 @@ impl Scanner {
     pub async fn pass(&mut self) -> Result<PassReport> {
         let mut report = PassReport::default();
         self.names.refresh();
-        let rules = store::load_rules(&self.pool).await?;
+        let mut rules = store::load_rules(&self.pool).await?;
         let cars = store::cars(&self.pool).await?;
         let vehicles = self.blocking(|g| g.vehicles()).await?;
         let plates: HashMap<String, String> =
@@ -429,6 +436,8 @@ impl Scanner {
                 .cmp(&a.day)
                 .then_with(|| a.vehicle_id.cmp(&b.vehicle_id))
         });
+        // Known now, not only when the pass ends (a pass can take minutes).
+        store::record_backlog(&self.pool, (fresh.len() + backlog.len()) as i32).await?;
 
         let budget = Duration::from_secs(self.cfg.pass_budget_secs);
         let mut work = Duration::ZERO;
@@ -441,7 +450,7 @@ impl Scanner {
                 .get(&(job.vehicle_id.clone(), job.day.clone()))
                 .cloned();
             match self
-                .scan_day(&rules, &cars, &plates, prev.as_ref(), job, &mut report)
+                .scan_day(&mut rules, &cars, &plates, prev.as_ref(), job, &mut report)
                 .await
             {
                 Ok(Some(f)) => {
@@ -480,7 +489,7 @@ impl Scanner {
                 .get(&(job.vehicle_id.clone(), job.day.clone()))
                 .cloned();
             match self
-                .scan_day(&rules, &cars, &plates, prev.as_ref(), job, &mut report)
+                .scan_day(&mut rules, &cars, &plates, prev.as_ref(), job, &mut report)
                 .await
             {
                 Ok(_) => report.days += 1,
