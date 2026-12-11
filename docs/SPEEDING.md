@@ -72,6 +72,23 @@ Road speed histograms count a day once, and only after it is settled (before yes
 | `SPEEDING_PASS_BUDGET_SECS` | 300 |
 | `SPEEDING_LIVE_EVERY_SECS` | 60 |
 | `SPEEDING_BACKFILL_FROM` | 2025-04-17 |
+| `SPEEDING_ALERT_EXCESS_KMH` | 30 (0 turns phone alerts off) |
+| `SPEEDING_ALERT_COOLDOWN_MINS` | 30 |
+| `SPEEDING_NTFY_TOPIC` | the bank messages' `NTFY_TOPIC` |
+
+## Phone alerts
+
+The live check pushes an ntfy alert when a truck is at least `SPEEDING_ALERT_EXCESS_KMH` over
+its road's truck limit on two positions in a row (about two minutes; one reading can be a GPS
+jump). The same truck is not announced again for `SPEEDING_ALERT_COOLDOWN_MINS`.
+
+- Title: plate, speed and limit. Body: how far over, the road, the driver today (from trips).
+- Tapping it opens the truck's position in Google Maps.
+- 40 km/h or more over is sent at the highest priority, with a siren tag.
+- On Dec 4–11, 2026, 30 over came to about 14 alerts a day across 14 trucks (20 over: about 31; 40 over: about 4).
+- Who was announced is kept in memory, so a restart can repeat an alert for a truck still over.
+
+To change the bar, edit the variable in `/opt/apex-rust/.env` and restart the service.
 
 ## Watching it
 

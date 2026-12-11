@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 
+use super::alerts::{send, AlertRule, Alerts};
 use super::detect::MOVING_KMH;
 use super::gps::Point;
 use super::limits::Rules;
@@ -33,17 +34,30 @@ fn push(trail: &mut VecDeque<Point>, p: Point) {
     }
 }
 
+/// One live check; returns how many trucks are over the limit.
 pub async fn tick(
     s: &Scanner,
     rules: &Rules,
     trails: &mut HashMap<String, VecDeque<Point>>,
 ) -> anyhow::Result<usize> {
+    Ok(check(s, rules, trails)
+        .await?
+        .iter()
+        .filter(|r| r.over)
+        .count())
+}
+
+/// One live check: every truck's row, as saved to `speeding.live`.
+pub async fn check(
+    s: &Scanner,
+    rules: &Rules,
+    trails: &mut HashMap<String, VecDeque<Point>>,
+) -> anyhow::Result<Vec<LiveRow>> {
     let g = s.gps.clone();
     let vehicles = tokio::task::spawn_blocking(move || g.vehicles()).await??;
     let cars = store::cars(&s.pool).await?;
     let now = Utc::now().timestamp();
     let mut rows = Vec::with_capacity(vehicles.len());
-    let mut over = 0;
     for v in &vehicles {
         let car = store::car_for(&cars, &v.id, &v.plate);
         let mut row = LiveRow {
@@ -116,20 +130,33 @@ pub async fn tick(
                 } else {
                     "moving".into()
                 };
-                over += usize::from(row.over);
             }
             _ => row.status = "moving (not matched to a road)".into(),
         }
         rows.push(row);
     }
     store::save_live(&s.pool, &rows).await?;
-    Ok(over)
+    Ok(rows)
 }
 
 pub async fn run(s: Scanner, every: Duration) {
     log::info!("speeding live check every {}s", every.as_secs());
     let mut trails: HashMap<String, VecDeque<Point>> = HashMap::new();
     let mut rules: Option<(Rules, std::time::Instant)> = None;
+    let mut alerts = Alerts::default();
+    let rule = AlertRule {
+        min_excess: s.cfg.alert_excess_kmh,
+        cooldown_secs: s.cfg.alert_cooldown_mins * 60,
+    };
+    if rule.min_excess > 0 && !s.cfg.alert_topic.is_empty() {
+        log::info!(
+            "speeding alerts at {} km/h over, {} min apart per truck",
+            rule.min_excess,
+            s.cfg.alert_cooldown_mins
+        );
+    } else {
+        log::info!("speeding alerts off (no ntfy topic, or SPEEDING_ALERT_EXCESS_KMH=0)");
+    }
     tokio::time::sleep(Duration::from_secs(15)).await;
     loop {
         // Re-read the rules when a change bumped their version, and every
@@ -149,8 +176,14 @@ pub async fn run(s: Scanner, every: Duration) {
             }
         }
         if let Some((r, _)) = &rules {
-            if let Err(e) = tick(&s, r, &mut trails).await {
-                log::warn!("speeding live: {e:#}");
+            match check(&s, r, &mut trails).await {
+                Ok(rows) if !s.cfg.alert_topic.is_empty() => {
+                    for row in alerts.due(rule, &rows, Utc::now().timestamp()) {
+                        send(&s.pool, &s.cfg.alert_topic, row);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("speeding live: {e:#}"),
             }
         }
         tokio::time::sleep(every).await;

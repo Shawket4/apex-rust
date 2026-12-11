@@ -18,7 +18,11 @@
 //!   SPEEDING_PASS_BUDGET_SECS 300 — work per pass before fresh days again
 //!   SPEEDING_LIVE_EVERY_SECS  60 (0 turns the live check off)
 //!   SPEEDING_BACKFILL_FROM    2025-04-17 — the first GPS day
+//!   SPEEDING_ALERT_EXCESS_KMH 30 — push an alert at this much over (0 = off)
+//!   SPEEDING_ALERT_COOLDOWN_MINS 30 — per truck, between alerts
+//!   SPEEDING_NTFY_TOPIC       ntfy topic for alerts (default NTFY_TOPIC)
 
+pub mod alerts;
 pub mod detect;
 pub mod gps;
 pub mod handlers;
@@ -42,6 +46,9 @@ pub struct SpeedingConfig {
     pub pass_budget_secs: u64,
     pub live_every_secs: u64,
     pub backfill_from: NaiveDate,
+    pub alert_excess_kmh: i16,
+    pub alert_cooldown_mins: i64,
+    pub alert_topic: String,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -75,6 +82,10 @@ impl SpeedingConfig {
             backfill_from: env("SPEEDING_BACKFILL_FROM")
                 .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok())
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(2025, 4, 17).expect("date")),
+            alert_excess_kmh: num("SPEEDING_ALERT_EXCESS_KMH", 30i16).clamp(0, 100),
+            alert_cooldown_mins: num("SPEEDING_ALERT_COOLDOWN_MINS", 30i64).clamp(1, 24 * 60),
+            alert_topic: env("SPEEDING_NTFY_TOPIC")
+                .unwrap_or_else(|| crate::config::CONFIG.ntfy_topic.clone()),
         }
     }
 }
